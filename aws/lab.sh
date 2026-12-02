@@ -34,6 +34,17 @@ aw() {
   aws --region "$region" "$@"
 }
 
+aws_file_uri() {
+  local path=$1
+  case $OSTYPE in
+    msys*|mingw*|cygwin*)
+      command -v cygpath >/dev/null || { echo "cygpath is required for AWS file paths on Windows." >&2; return 1; }
+      path=$(cygpath -m "$path") || return
+      ;;
+  esac
+  printf 'file://%s' "$path"
+}
+
 load_cli_state() {
   local account
   account=$(aw sts get-caller-identity --query Account --output text)
@@ -58,16 +69,18 @@ stack_state() {
 
 stack_output() {
   aw cloudformation describe-stacks --stack-name "$name" \
-    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" --output text
+    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" --output text | tr -d '\r'
 }
 
 apply_stack() {
+  local template_uri
   local -a role_flags=()
   if [[ -n ${AWS_CLOUDFORMATION_ROLE_ARN:-} ]]; then
     role_flags=(--role-arn "$AWS_CLOUDFORMATION_ROLE_ARN")
   fi
   if [[ $# == 0 ]]; then
-    aw cloudformation create-stack --stack-name "$name" --template-body "file://$root/aws/infra.yaml" \
+    template_uri=$(aws_file_uri "$root/aws/infra.yaml") || return
+    aw cloudformation create-stack --stack-name "$name" --template-body "$template_uri" \
       --capabilities CAPABILITY_IAM --tags "Key=course,Value=day16" "Key=day16_owner,Value=$owner" \
       "${role_flags[@]+"${role_flags[@]}"}" --parameters "ParameterKey=StudentCidr,ParameterValue=$student_cidr"
     aw cloudformation wait stack-create-complete --stack-name "$name"
@@ -193,6 +206,16 @@ endpoint() {
   printf 'http://%s:8080\n' "$ip"
 }
 
+logs() {
+  local log_group
+  log_group=$(stack_output LogGroup) || return
+  [[ $log_group == "/ecs/$name" ]] || { echo "Invalid or missing LogGroup stack output." >&2; return 1; }
+  case $OSTYPE in
+    msys*|mingw*|cygwin*) MSYS_NO_PATHCONV=1 aw logs tail "$log_group" --since 30m ;;
+    *) aw logs tail "$log_group" --since 30m ;;
+  esac
+}
+
 case "$action" in
   deploy) deploy ;;
   deploy-tf|destroy-tf) terraform_lab ;;
@@ -201,15 +224,16 @@ case "$action" in
     key_input=$(mktemp)
     trap 'rm -f "$key_input"' EXIT
     python3 "$root/app/read_key.py" "$env_file" > "$key_input"
+    key_uri=$(aws_file_uri "$key_input") || exit 1
     aw secretsmanager create-secret --name "day16/$name/llm-api-key/$provider" \
-      --secret-string "file://$key_input" --tags Key=course,Value=day16 --query ARN --output text
+      --secret-string "$key_uri" --tags Key=course,Value=day16 --query ARN --output text
     ;;
   endpoint) endpoint ;;
   verify)
     url=$(endpoint)
     DAY16_SERVICE_URL="$url" python3 "$root/app/smoke.py"
     ;;
-  logs) aw logs tail "/ecs/$name" --since 30m ;;
+  logs) logs ;;
   destroy)
     load_cli_state
     state=$(stack_state)
